@@ -3,6 +3,8 @@ lmtp_listen = "127.0.0.1:2424"
 # lmtp_unix_socket = "/var/run/postcrypt/lmtp.sock"
 max_message_size = 26214400
 connection_timeout_seconds = 60
+max_connections = 32
+max_recipients = 100
 
 [smtp]
 host = "127.0.0.1"
