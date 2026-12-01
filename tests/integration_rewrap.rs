@@ -6,7 +6,7 @@ use pgp::{
     policy::StandardPolicy,
     serialize::{stream::*, Serialize},
     types::SymmetricAlgorithm,
-    Cert, Fingerprint, KeyHandle,
+    Cert, KeyHandle,
 };
 use postcrypt::{config::ListConfig, crypto::rewrap::rewrap_armored, mime::pgpmime};
 use sequoia_openpgp as pgp;
@@ -18,6 +18,7 @@ use std::{
 
 fn cert(address: &str) -> Result<Cert> {
     Ok(CertBuilder::new()
+        .set_profile(pgp::Profile::RFC4880)?
         .add_userid(address)
         .add_signing_subkey()
         .add_transport_encryption_subkey()
@@ -40,14 +41,16 @@ fn encrypt(list: &Cert, signer: &Cert, text: &[u8]) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     {
         let message = Armorer::new(Message::new(&mut output)).build()?;
-        let message = Encryptor2::for_recipients(
+        let message = Encryptor::for_recipients(
             message,
             list.keys()
                 .with_policy(&policy, None)
-                .for_transport_encryption(),
+                .for_transport_encryption()
+                // Exercise the gateway's v3 PKESK / SEIPDv1 compatibility profile.
+                .map(|key| Recipient::new(pgp::types::Features::empty(), None, key.key())),
         )
         .build()?;
-        let message = Signer::new(message, pair).build()?;
+        let message = Signer::new(message, pair)?.build()?;
         let mut message = LiteralWriter::new(message).build()?;
         message.write_all(text)?;
         message.finalize()?;
@@ -85,22 +88,19 @@ impl VerificationHelper for Helper {
     }
 }
 impl DecryptionHelper for Helper {
-    fn decrypt<D>(
+    fn decrypt(
         &mut self,
         pkesks: &[pgp::packet::PKESK],
         _: &[pgp::packet::SKESK],
         hint: Option<SymmetricAlgorithm>,
-        mut decrypt: D,
-    ) -> pgp::Result<Option<Fingerprint>>
-    where
-        D: FnMut(SymmetricAlgorithm, &SessionKey) -> bool,
-    {
+        decrypt: &mut dyn FnMut(Option<SymmetricAlgorithm>, &SessionKey) -> bool,
+    ) -> pgp::Result<Option<Cert>> {
         for key in self.recipient.keys().unencrypted_secret() {
             let mut pair = key.key().clone().into_keypair()?;
             for pkesk in pkesks {
                 if let Some((algo, sk)) = pkesk.decrypt(&mut pair, hint) {
                     if decrypt(algo, &sk) {
-                        return Ok(Some(self.recipient.fingerprint()));
+                        return Ok(Some(self.recipient.clone()));
                     }
                 }
             }
@@ -308,7 +308,7 @@ fn skips_revoked_and_expired_subscribers() -> Result<()> {
         .add_userid("revoked@example.com")
         .add_transport_encryption_subkey()
         .generate()?;
-    let revoked = revoked.insert_packets(revocation)?;
+    let (revoked, _) = revoked.insert_packets(revocation)?;
     let expired = CertBuilder::new()
         .set_creation_time(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
         .set_validity_period(std::time::Duration::from_secs(3600))
@@ -381,13 +381,15 @@ fn gnupg_bidirectional_interoperability() -> Result<()> {
     let list = cert("team@example.com")?;
     let alice = cert("alice@example.com")?;
     let bob = cert("bob@example.com")?;
-    let keys = temp.path().join("keys.pgp");
-    let mut file = fs::File::create(&keys)?;
-    list.as_tsk().serialize(&mut file)?;
-    alice.as_tsk().serialize(&mut file)?;
-    bob.as_tsk().serialize(&mut file)?;
-    drop(file);
-    run(&home, &["--import", keys.to_str().unwrap()])?;
+    let list_key = temp.path().join("list.pgp");
+    let alice_key = temp.path().join("alice.pgp");
+    let bob_key = temp.path().join("bob.pgp");
+    list.as_tsk().serialize(&mut fs::File::create(&list_key)?)?;
+    alice.as_tsk().serialize(&mut fs::File::create(&alice_key)?)?;
+    bob.as_tsk().serialize(&mut fs::File::create(&bob_key)?)?;
+    run(&home, &["--import", list_key.to_str().unwrap()])?;
+    run(&home, &["--import", alice_key.to_str().unwrap()])?;
+    run(&home, &["--import", bob_key.to_str().unwrap()])?;
     let text =
         b"Content-Type: text/plain\r\n\r\nInteroperable signed mail.\r\n\r\nSecond paragraph.\r\n";
     let plain = temp.path().join("plain");

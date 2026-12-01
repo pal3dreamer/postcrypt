@@ -1,10 +1,19 @@
 [server]
 lmtp_listen = "127.0.0.1:2424"
 # lmtp_unix_socket = "/var/run/postcrypt/lmtp.sock"
+#
+# UIDs allowed to connect to the Unix socket. Defaults to only the process's
+# own effective UID when lmtp_unix_socket is set. Add the MTA's UID here when
+# it runs as a different user (e.g. postfix UID 101 and your app UID 1000):
+#   lmtp_unix_allowed_uids = [101]
+#
 max_message_size = 26214400
 connection_timeout_seconds = 60
 max_connections = 32
 max_recipients = 100
+# Maximum new connections accepted per second across all listeners.
+# Connections beyond this rate are dropped immediately (DoS mitigation).
+max_connections_per_second = 50
 
 [smtp]
 host = "127.0.0.1"

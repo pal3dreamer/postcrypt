@@ -31,10 +31,12 @@ fn fixture() -> Result<(tempfile::TempDir, Config)> {
         server: ServerConfig {
             lmtp_listen: "127.0.0.1:2424".into(),
             lmtp_unix_socket: None,
+            lmtp_unix_allowed_uids: None,
             max_message_size: 10000,
             connection_timeout_seconds: 10,
             max_connections: 2,
             max_recipients: 2,
+            max_connections_per_second: 50,
         },
         smtp: SmtpConfig {
             host: "localhost".into(),

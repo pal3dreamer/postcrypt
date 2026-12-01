@@ -54,9 +54,19 @@ The implementation avoids doing so, which reduces accidental plaintext exposure;
 it does not prevent a compromised forwarding server from decrypting messages.
 Payload integrity and signatures are verified by subscriber clients.
 
-The requested Sequoia 1.x RustCrypto backend requires explicit experimental and
-variable-time cryptography feature opt-ins. Review this backend choice before
-deploying a network-facing service.
+Sequoia OpenPGP requires 2.5 or later, including the CVE-2025-67897 fix
+(first released in 2.1.0) and the November 2026 security fixes. Builds use the
+OpenSSL backend to avoid known vulnerable RustCrypto dependencies. Install the
+OpenSSL development headers, libclang, and pkg-config to build (on Debian/Ubuntu:
+`apt-get install libssl-dev pkg-config clang`). Keep the system OpenSSL library updated
+alongside the application; Cargo advisory scans cover Rust packages only.
+
+CI audits `Cargo.lock` against RustSec on pushes, pull requests, and daily, so
+newly disclosed advisories are checked even without source changes. Run
+`cargo install cargo-audit --locked` and `cargo audit --file Cargo.lock --deny warnings` locally before
+deployment. Dependabot proposes daily Cargo updates and weekly GitHub Actions
+updates. Review and merge passing security updates promptly; a clean advisory
+scan does not establish the absence of undisclosed vulnerabilities.
 
 ## Transport behavior
 

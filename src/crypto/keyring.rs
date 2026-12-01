@@ -1,11 +1,54 @@
 use anyhow::{Context, Result};
-use sequoia_openpgp::{cert::Cert, packet::Packet, parse::Parse, policy::StandardPolicy};
-use std::{fs, path::Path};
+use sequoia_openpgp::{
+    cert::Cert,
+    packet::Packet,
+    parse::Parse,
+    policy::StandardPolicy,
+    types::PublicKeyAlgorithm,
+};
+use std::{fs, io::Read, path::Path};
+
+/// Allowlist of public-key algorithms accepted for subscriber and list keys.
+/// This is defense-in-depth: Sequoia's StandardPolicy already rejects obsolete
+/// algorithms, but an explicit check surfaces them as a clear error rather than
+/// a policy rejection.
+fn is_acceptable_pk_algorithm(algo: PublicKeyAlgorithm) -> bool {
+    matches!(
+        algo,
+        PublicKeyAlgorithm::RSAEncryptSign
+            | PublicKeyAlgorithm::ECDH
+            | PublicKeyAlgorithm::EdDSA
+    )
+}
+
+/// Short, non-identifying form of a fingerprint for logs: last 8 hex digits.
+fn short_fingerprint(fp: &sequoia_openpgp::Fingerprint) -> String {
+    let hex = fp.to_hex();
+    let start = hex.len().saturating_sub(8);
+    format!("…{}", &hex[start..])
+}
 
 pub fn load_cert(path: &Path) -> Result<Cert> {
-    let bytes = fs::read(path)
+    let bytes = read_regular_file(path)
         .with_context(|| format!("reading OpenPGP certificate {}", path.display()))?;
     Cert::from_bytes(&bytes).context("parsing OpenPGP certificate")
+}
+
+/// Open `path`, verify via fstat that it is a regular file (not a symlink or
+/// device that was swapped in after the directory-entry check), then read it.
+/// This closes the TOCTOU window between symlink_metadata and the actual read.
+fn read_regular_file(path: &Path) -> Result<Vec<u8>> {
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let meta = file.metadata()
+        .with_context(|| format!("fstat {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        anyhow::bail!("not a regular file: {}", path.display());
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(bytes)
 }
 
 pub fn certificate_usable(cert: &Cert, policy: &StandardPolicy) -> bool {
@@ -98,14 +141,18 @@ pub fn load_subscribers(dir: &Path, strict: bool) -> Result<SubscriberSnapshot> 
             .parse()
             .context("invalid pinned fingerprint")?;
         let path = dir.join(&subscriber.certificate);
-        if !fs::symlink_metadata(&path)?.file_type().is_file() {
-            anyhow::bail!("subscriber certificate must be a regular file, not a symlink");
-        }
-        let cert = load_cert(&path)?;
+        // Use read_regular_file to open and fstat atomically, closing the TOCTOU
+        // window between a directory-entry check and the actual read.
+        let cert = {
+            let bytes = read_regular_file(&path)
+                .with_context(|| format!("reading subscriber certificate {}", path.display()))?;
+            Cert::from_bytes(&bytes).context("parsing subscriber certificate")?
+        };
         if cert.fingerprint() != expected {
             anyhow::bail!("subscriber certificate fingerprint mismatch");
         }
-        let valid = certificate_usable(&cert, &policy)
+        // Verify every encryption-capable key uses an acceptable algorithm.
+        let policy_check = certificate_usable(&cert, &policy)
             && cert
                 .keys()
                 .with_policy(&policy, None)
@@ -115,14 +162,33 @@ pub fn load_subscribers(dir: &Path, strict: bool) -> Result<SubscriberSnapshot> 
                 .for_transport_encryption()
                 .next()
                 .is_some();
-        if !valid {
+        let algo_check = cert
+            .keys()
+            .any(|k| !is_acceptable_pk_algorithm(k.key().pk_algo()));
+        if algo_check {
+            if strict {
+                anyhow::bail!(
+                    "subscriber {} uses an unacceptable public-key algorithm",
+                    short_fingerprint(&cert.fingerprint())
+                );
+            }
+            tracing::warn!(
+                fingerprint = %short_fingerprint(&cert.fingerprint()),
+                "skipping subscriber with unacceptable public-key algorithm"
+            );
+            continue;
+        }
+        if !policy_check {
             if strict {
                 anyhow::bail!(
                     "subscriber {} has no valid encryption key",
-                    cert.fingerprint()
+                    short_fingerprint(&cert.fingerprint())
                 );
             }
-            tracing::warn!(fingerprint = %cert.fingerprint(), "skipping subscriber with no usable encryption key");
+            tracing::warn!(
+                fingerprint = %short_fingerprint(&cert.fingerprint()),
+                "skipping subscriber with no usable encryption key"
+            );
             continue;
         }
         snapshot.certs.push(cert);
@@ -149,6 +215,13 @@ pub fn load_list(list: &crate::config::ListConfig) -> Result<Cert> {
     let policy = StandardPolicy::new();
     if !certificate_usable(&cert, &policy) {
         anyhow::bail!("list certificate is expired, revoked, or invalid");
+    }
+    // Verify the list key's algorithm is in the acceptable set.
+    if cert
+        .keys()
+        .any(|k| !is_acceptable_pk_algorithm(k.key().pk_algo()))
+    {
+        anyhow::bail!("list certificate uses an unacceptable public-key algorithm");
     }
     let key = cert
         .keys()

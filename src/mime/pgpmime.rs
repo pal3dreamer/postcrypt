@@ -3,8 +3,8 @@ use crate::{
     crypto::{keyring, rewrap},
     error::{MimeError, PolicyViolation},
 };
+use base64::Engine as _;
 use mail_parser::{MessageParser, MimeHeaders, PartType};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn process(raw: &[u8], list: &ListConfig) -> anyhow::Result<Vec<u8>> {
     Ok(prepare(raw, list)?.message)
@@ -87,10 +87,7 @@ pub fn prepare(raw: &[u8], list: &ListConfig) -> anyhow::Result<PreparedMessage>
     let subscribers = keyring::load_subscribers(&list.subscribers_dir, false)?;
     let rewritten = rewrap::rewrap_armored(armored, &secret, &subscribers.certs)
         .map_err(|e| anyhow::anyhow!(e))?;
-    let boundary = format!(
-        "postcrypt-{}",
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-    );
+    let boundary = random_boundary(&rewritten)?;
     out.push_str(&format!("\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: inline; filename=\"msg.asc\"\r\n\r\n"));
     out.push_str(std::str::from_utf8(&rewritten)?);
     out.push_str(&format!("\r\n--{boundary}--\r\n"));
@@ -98,4 +95,22 @@ pub fn prepare(raw: &[u8], list: &ListConfig) -> anyhow::Result<PreparedMessage>
         message: out.into_bytes(),
         recipients: subscribers.addresses,
     })
+}
+
+/// Generate a cryptographically random MIME boundary that doesn't collide
+/// with the message content. Boundaries must be unique per RFC 2046 and not
+/// appear in the MIME parts; this ensures both properties.
+fn random_boundary(message: &[u8]) -> anyhow::Result<String> {
+    // Generate 16 random bytes → base64 encoding for a readable boundary.
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("random boundary generation failed: {e}"))? ;
+    let encoded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&bytes);
+    let candidate = format!("postcrypt-{}", encoded);
+    // Check the boundary isn't already in the message (defensive, cheap).
+    if message.windows(candidate.len()).any(|w| w == candidate.as_bytes()) {
+        // Collision is astronomically unlikely; recursive call catches infinite loops.
+        return random_boundary(message);
+    }
+    Ok(candidate)
 }

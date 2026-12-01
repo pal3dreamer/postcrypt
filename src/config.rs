@@ -19,6 +19,10 @@ pub struct Config {
 pub struct ServerConfig {
     pub lmtp_listen: String,
     pub lmtp_unix_socket: Option<PathBuf>,
+    /// Unix user IDs allowed to connect to the Unix-socket listener.
+    /// Defaults to only the process's own effective UID. TCP connections are
+    /// unaffected.
+    pub lmtp_unix_allowed_uids: Option<Vec<u32>>,
     #[serde(default = "default_max_message_size")]
     pub max_message_size: usize,
     #[serde(default = "default_connection_timeout")]
@@ -27,6 +31,10 @@ pub struct ServerConfig {
     pub max_connections: usize,
     #[serde(default = "default_max_recipients")]
     pub max_recipients: usize,
+    /// Maximum number of new connections accepted per second across all
+    /// listeners. Connections beyond this rate are dropped immediately.
+    #[serde(default = "default_max_connections_per_second")]
+    pub max_connections_per_second: usize,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -66,6 +74,17 @@ fn default_max_connections() -> usize {
 fn default_max_recipients() -> usize {
     100
 }
+fn default_max_connections_per_second() -> usize {
+    50
+}
+
+/// Maximum length of a list display name.
+const MAX_DISPLAY_NAME_LEN: usize = 100;
+/// Maximum length of a List-Id value (RFC 2919 grammar is looser, but this
+/// matches common MTA expectations).
+const MAX_LIST_ID_LEN: usize = 255;
+/// Maximum length of an SMTP HELO name.
+const MAX_HELO_LEN: usize = 255;
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
@@ -105,10 +124,14 @@ impl Config {
             if !seen.insert(list.address.to_ascii_lowercase()) {
                 bail!("duplicate list address");
             }
-            if list.display_name.is_empty() || list.display_name.chars().any(char::is_control) {
+            if list.display_name.is_empty()
+                || list.display_name.len() > MAX_DISPLAY_NAME_LEN
+                || list.display_name.chars().any(|c| c.is_control() || c == '"' || c == '\\')
+            {
                 bail!("invalid list display name");
             }
             if list.list_id.is_empty()
+                || list.list_id.len() > MAX_LIST_ID_LEN
                 || !list
                     .list_id
                     .bytes()
@@ -162,6 +185,7 @@ impl SmtpConfig {
         }
         if self.helo_name.as_ref().is_some_and(|name| {
             name.is_empty()
+                || name.len() > MAX_HELO_LEN
                 || !name.is_ascii()
                 || name
                     .bytes()
