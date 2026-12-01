@@ -197,6 +197,8 @@ fn signed_mime_forwarding_preserves_ciphertext_and_signature() -> Result<()> {
     for (name, cert) in [("alice", &alice), ("bob", &bob), ("charlie", &charlie)] {
         cert.serialize(&mut fs::File::create(subs.join(format!("{name}.pgp")))?)?;
     }
+    let manifest = [("alice", &alice), ("bob", &bob), ("charlie", &charlie)].iter().map(|(name, cert)| format!("[[subscribers]]\naddress = \"{name}@example.com\"\ncertificate = \"{name}.pgp\"\nfingerprint = \"{}\"\n", cert.fingerprint())).collect::<String>();
+    fs::write(subs.join("subscribers.toml"), manifest)?;
     let config = ListConfig {
         address: "team@example.com".into(),
         display_name: "Security Team".into(),
@@ -207,7 +209,24 @@ fn signed_mime_forwarding_preserves_ciphertext_and_signature() -> Result<()> {
         reject_unencrypted: true,
     };
     let raw = format!("From: Alice <alice@example.com>\r\nSubject: signed secret\r\nMessage-ID: <original@example.com>\r\nDKIM-Signature: invalid\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"test\"\r\n\r\n--test\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n\r\n--test\r\nContent-Type: application/octet-stream\r\n\r\n{}\r\n--test--\r\n", std::str::from_utf8(&encrypted)?);
-    let output = pgpmime::process(raw.as_bytes(), &config)?;
+    let prepared = pgpmime::prepare(raw.as_bytes(), &config)?;
+    let mut addresses = prepared
+        .recipients
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    addresses.sort();
+    assert_eq!(
+        addresses,
+        [
+            "alice@example.com",
+            "bob@example.com",
+            "charlie@example.com"
+        ]
+    );
+    // Delivery addresses survive a membership change after processing.
+    fs::remove_file(config.subscribers_dir.join("subscribers.toml"))?;
+    let output = prepared.message;
     let parsed = mail_parser::MessageParser::default()
         .parse(&output)
         .unwrap();
@@ -228,10 +247,15 @@ fn signed_mime_forwarding_preserves_ciphertext_and_signature() -> Result<()> {
         .split("\r\n\r\n")
         .next()
         .unwrap();
-    assert!(headers.contains("From: Alice via Security Team <team@example.com>"));
+    assert!(headers.contains("Alice via Security Team"));
+    assert!(headers.contains("<team@example.com>"));
     assert!(headers.contains("Reply-To: alice@example.com"));
     assert!(!headers.contains("DKIM-Signature"));
     assert!(headers.contains("Message-ID: <original@example.com>"));
+    assert!(pgpmime::process(&output, &config)
+        .unwrap_err()
+        .to_string()
+        .contains("loop marker"));
     let error = pgpmime::process(b"From: alice@example.com\r\n\r\nplaintext", &config).unwrap_err();
     assert!(matches!(
         error.downcast_ref::<postcrypt::error::PolicyViolation>(),
@@ -277,6 +301,33 @@ fn skips_unusable_subscribers_and_rejects_wrong_list_key() -> Result<()> {
 }
 
 #[test]
+fn skips_revoked_and_expired_subscribers() -> Result<()> {
+    let list = cert("team@example.com")?;
+    let alice = cert("alice@example.com")?;
+    let (revoked, revocation) = CertBuilder::new()
+        .add_userid("revoked@example.com")
+        .add_transport_encryption_subkey()
+        .generate()?;
+    let revoked = revoked.insert_packets(revocation)?;
+    let expired = CertBuilder::new()
+        .set_creation_time(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+        .set_validity_period(std::time::Duration::from_secs(3600))
+        .add_transport_encryption_subkey()
+        .generate()?
+        .0;
+    let encrypted = encrypt(&list, &alice, b"still confidential")?;
+    let output = rewrap_armored(
+        &encrypted,
+        &list,
+        &[revoked.clone(), expired.clone(), alice.clone()],
+    )?;
+    assert_eq!(decrypt(&output, &alice, &alice)?, b"still confidential");
+    assert!(decrypt(&output, &revoked, &alice).is_err());
+    assert!(decrypt(&output, &expired, &alice).is_err());
+    Ok(())
+}
+
+#[test]
 fn rejects_non_message_packet_structures() -> Result<()> {
     let list = cert("team@example.com")?;
     let alice = cert("alice@example.com")?;
@@ -297,5 +348,105 @@ fn rejects_non_message_packet_structures() -> Result<()> {
         }
         assert!(rewrap_armored(&armored, &list, std::slice::from_ref(&alice)).is_err());
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires GnuPG; run cargo test --test integration_rewrap -- --ignored"]
+fn gnupg_bidirectional_interoperability() -> Result<()> {
+    use std::process::Command;
+    fn run(home: &std::path::Path, args: &[&str]) -> Result<std::process::Output> {
+        let output = Command::new("gpg")
+            .arg("--homedir")
+            .arg(home)
+            .args([
+                "--batch",
+                "--no-tty",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase",
+                "",
+            ])
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            bail!("GnuPG failed: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        Ok(output)
+    }
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().join("gnupg");
+    fs::create_dir(&home)?;
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+    let list = cert("team@example.com")?;
+    let alice = cert("alice@example.com")?;
+    let bob = cert("bob@example.com")?;
+    let keys = temp.path().join("keys.pgp");
+    let mut file = fs::File::create(&keys)?;
+    list.as_tsk().serialize(&mut file)?;
+    alice.as_tsk().serialize(&mut file)?;
+    bob.as_tsk().serialize(&mut file)?;
+    drop(file);
+    run(&home, &["--import", keys.to_str().unwrap()])?;
+    let text =
+        b"Content-Type: text/plain\r\n\r\nInteroperable signed mail.\r\n\r\nSecond paragraph.\r\n";
+    let plain = temp.path().join("plain");
+    fs::write(&plain, text)?;
+    let incoming = temp.path().join("incoming.asc");
+    run(
+        &home,
+        &[
+            "--trust-model",
+            "always",
+            "--cipher-algo",
+            "AES256",
+            "--compress-algo",
+            "zlib",
+            "--armor",
+            "--local-user",
+            &alice.fingerprint().to_hex(),
+            "--recipient",
+            &list.fingerprint().to_hex(),
+            "--output",
+            incoming.to_str().unwrap(),
+            "--sign",
+            "--encrypt",
+            plain.to_str().unwrap(),
+        ],
+    )?;
+    let encrypted = fs::read(incoming)?;
+    let forwarded = rewrap_armored(&encrypted, &list, std::slice::from_ref(&bob))?;
+    assert_eq!(seip(&forwarded), seip(&encrypted));
+    assert_eq!(decrypt(&forwarded, &bob, &alice)?, text);
+    let sequoia = encrypt(&list, &alice, text)?;
+    let forwarded = rewrap_armored(&sequoia, &list, std::slice::from_ref(&bob))?;
+    let outbound = temp.path().join("outbound.asc");
+    fs::write(&outbound, &forwarded)?;
+    // Remove the list and sender secrets to prove GnuPG uses Bob's secret key.
+    run(
+        &home,
+        &[
+            "--yes",
+            "--delete-secret-keys",
+            &list.fingerprint().to_hex(),
+            &alice.fingerprint().to_hex(),
+        ],
+    )?;
+    let output = run(
+        &home,
+        &["--status-fd", "2", "--decrypt", outbound.to_str().unwrap()],
+    )?;
+    assert_eq!(output.stdout, text);
+    let status = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        status
+            .lines()
+            .any(|line| line.starts_with("[GNUPG:] VALIDSIG ")
+                && (line.ends_with(&alice.fingerprint().to_hex())
+                    || line.split_whitespace().nth(2)
+                        == Some(alice.fingerprint().to_hex().as_str()))),
+        "{status}"
+    );
+    assert_eq!(seip(&forwarded), seip(&sequoia));
     Ok(())
 }

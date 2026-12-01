@@ -18,7 +18,7 @@ postcrypt pipe --config config.toml --list team@example.com < message.eml
 postcrypt serve --config config.toml
 ```
 
-Private keys must not be group- or world-writable. Passphrases are read from
+Private keys must not be group- or world-accessible or symlinks. Passphrases are read from
 the configured environment variable and are never logged.
 
 ## Security boundary
@@ -33,8 +33,9 @@ Run `cargo test` and `cargo clippy --all-targets -- -D warnings` before deployme
 ## Development status and verification
 
 This is a development implementation, not yet ready for production deployment.
-Subscriber address mapping, header processing, stronger configuration validation,
-and mail-client interoperability still need further work.
+Automated crypto, MIME, header, configuration, and transport tests run in CI.
+GnuPG interoperability is tested separately. Real desktop-mail-client testing,
+an independent security review, and a deployment trial are still needed.
 
 `tests/integration_rewrap.rs` generates a list key, three subscriber certificates,
 and an outsider certificate without invoking GnuPG. It signs and encrypts a
@@ -81,5 +82,49 @@ MTA. Outbound operations have a 30-second timeout and a 60-second total deadline
 
 There is no durable delivery journal. An SMTP acceptance followed by a connection
 failure before the LMTP acknowledgement can cause duplicates on retry. Configure
-the upstream MTA as the durable queue. Subscriber mappings are still read from
-certificate User IDs and will be replaced in the next phase.
+the upstream MTA as the durable queue. Outbound mail uses the null reverse path
+to avoid bounce loops. An `X-Postcrypt-Processed` header prevents forwarding a
+message through this gateway twice; configured lists cannot be subscribers.
+
+## Subscriber configuration
+
+Each list's `subscribers_dir` must contain `subscribers.toml`, following
+[`subscribers.example.toml`](subscribers.example.toml). Each entry explicitly
+maps an SMTP address to a certificate filename and full primary fingerprint.
+Obtain and verify fingerprints through a trusted channel. Certificate User IDs
+are never used as delivery destinations. Certificate filenames must stay within
+that directory and cannot be symlinks.
+
+This replaces the original automatic directory scan: adding a certificate alone
+does not authorize delivery. Pin it in the manifest as well. The crypto and SMTP
+steps share one validated recipient snapshot per message. Invalid fingerprints,
+missing files, and malformed manifests fail closed; expired or revoked encryption
+keys are skipped during forwarding, while `check` reports them as errors. Delivery
+fails if no usable subscribers remain. Changes are picked up for the next message;
+replace manifests and certificates atomically to avoid transient failures.
+
+`postcrypt check` validates list address uniqueness, safe header configuration,
+private-key permissions, passphrase unlocking, usable secret encryption keys,
+pinned subscriber certificates, and SMTP secret availability. It does not connect
+to the SMTP server. Pipe exit codes are 0 (success), 67 (unknown list),
+69 (rejected message), and 75 (temporary/configuration/relay failure).
+
+## Interoperability testing
+
+Normal tests use only Sequoia. To run the GnuPG test:
+
+```sh
+cargo test --test integration_rewrap -- --ignored
+```
+
+The test imports generated certificates into an isolated temporary GnuPG home.
+It tests GnuPG signing/encryption followed by rewrapping and Sequoia verification,
+then Sequoia signing/encryption followed by rewrapping and GnuPG verification.
+The latter deletes the list and sender secret keys before decrypting as Bob.
+Both directions compare complete SEIPD bytes. Tested locally with GnuPG 2.4.9.
+CI runs the same test with Ubuntu's GnuPG version.
+
+GnuPG interoperability does not demonstrate Thunderbird, Outlook, Apple Mail,
+or protected-header rendering compatibility. Before deployment, send signed
+PGP/MIME fixtures through the target MTA and inspect decryption, signature status,
+Reply-To, threading, and protected headers in the mail clients you support.

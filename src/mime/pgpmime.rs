@@ -7,6 +7,25 @@ use mail_parser::{MessageParser, MimeHeaders, PartType};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn process(raw: &[u8], list: &ListConfig) -> anyhow::Result<Vec<u8>> {
+    Ok(prepare(raw, list)?.message)
+}
+
+pub struct PreparedMessage {
+    pub message: Vec<u8>,
+    pub recipients: Vec<lettre::Address>,
+}
+
+pub fn prepare(raw: &[u8], list: &ListConfig) -> anyhow::Result<PreparedMessage> {
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or(MimeError::InvalidMultipartEncrypted)?;
+    if header_end > crate::mime::headers::MAX_HEADER_SIZE {
+        return Err(MimeError::InvalidHeaders("headers exceed size limit".into()).into());
+    }
+    let original_headers = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| MimeError::InvalidHeaders("headers must be UTF-8 or ASCII".into()))?;
+    let mut out = crate::mime::headers::rewrite(original_headers, list)?;
     let message = MessageParser::default()
         .parse(raw)
         .ok_or(MimeError::InvalidMultipartEncrypted)?;
@@ -64,30 +83,19 @@ pub fn process(raw: &[u8], list: &ListConfig) -> anyhow::Result<Vec<u8>> {
         PartType::Binary(bytes) | PartType::InlineBinary(bytes) => bytes.as_ref(),
         _ => return Err(MimeError::InvalidArmor.into()),
     };
-    let passphrase = list
-        .passphrase_env
-        .as_ref()
-        .map(std::env::var)
-        .transpose()?;
-    let secret = keyring::load_secret_key(&list.private_key_path, passphrase.as_deref())?;
-    let subscribers = keyring::valid_subscriber_certs(
-        &list.subscribers_dir,
-        &sequoia_openpgp::policy::StandardPolicy::new(),
-    )?;
-    let rewritten =
-        rewrap::rewrap_armored(armored, &secret, &subscribers).map_err(|e| anyhow::anyhow!(e))?;
+    let secret = keyring::load_list(list)?;
+    let subscribers = keyring::load_subscribers(&list.subscribers_dir, false)?;
+    let rewritten = rewrap::rewrap_armored(armored, &secret, &subscribers.certs)
+        .map_err(|e| anyhow::anyhow!(e))?;
     let boundary = format!(
         "postcrypt-{}",
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
     );
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or(MimeError::InvalidMultipartEncrypted)?;
-    let original_headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
-    let mut out = crate::mime::headers::rewrite(&original_headers, list);
     out.push_str(&format!("\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: inline; filename=\"msg.asc\"\r\n\r\n"));
     out.push_str(std::str::from_utf8(&rewritten)?);
     out.push_str(&format!("\r\n--{boundary}--\r\n"));
-    Ok(out.into_bytes())
+    Ok(PreparedMessage {
+        message: out.into_bytes(),
+        recipients: subscribers.addresses,
+    })
 }

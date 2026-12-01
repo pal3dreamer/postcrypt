@@ -1,25 +1,17 @@
-use crate::{
-    config::{ListConfig, SmtpConfig},
-    crypto::keyring,
-};
+use crate::config::{ListConfig, SmtpConfig};
 use anyhow::{Context, Result};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{
     address::Envelope, message::Mailbox, AsyncSmtpTransport, AsyncTransport, Tokio1Executor,
 };
 
-pub async fn send(config: &SmtpConfig, body: &[u8], list: &ListConfig) -> Result<()> {
+pub async fn send(
+    config: &SmtpConfig,
+    body: &[u8],
+    list: &ListConfig,
+    recipients: &[lettre::Address],
+) -> Result<()> {
     config.validate()?;
-    let certs = keyring::valid_subscriber_certs(
-        &list.subscribers_dir,
-        &sequoia_openpgp::policy::StandardPolicy::new(),
-    )?;
-    let mut recipients = Vec::new();
-    for cert in &certs {
-        for address in keyring::subscriber_addresses(cert) {
-            recipients.push(address);
-        }
-    }
     if recipients.is_empty() {
         anyhow::bail!("no subscriber email addresses found");
     }
@@ -28,11 +20,8 @@ pub async fn send(config: &SmtpConfig, body: &[u8], list: &ListConfig) -> Result
         .parse::<Mailbox>()
         .context("invalid list address")?
         .email;
-    let recipient_addresses = recipients
-        .into_iter()
-        .map(|address| address.parse().context("invalid subscriber address"))
-        .collect::<Result<Vec<_>>>()?;
-    let envelope = Envelope::new(Some(sender), recipient_addresses)?;
+    let envelope = Envelope::new(None, recipients.to_vec())?;
+    let _ = sender;
     let mut builder = if config.starttls {
         AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)?
     } else {
@@ -141,12 +130,10 @@ mod tests {
             reject_unencrypted: true,
         };
         let body = b"From: team@example.com\r\nSubject: opaque\r\n\r\nbody\r\n";
-        send(&config, body, &list).await?;
+        send(&config, body, &list, &["alice@example.com".parse()?]).await?;
         let (commands, data) = server.await?;
         assert_eq!(commands[0], "EHLO postcrypt.example\r\n");
-        assert!(commands
-            .iter()
-            .any(|c| c.starts_with("MAIL FROM:<team@example.com>")));
+        assert!(commands.iter().any(|c| c.starts_with("MAIL FROM:<>")));
         assert!(commands
             .iter()
             .any(|c| c == "RCPT TO:<alice@example.com>\r\n"));
@@ -166,7 +153,7 @@ mod tests {
         };
         assert!(config.validate().is_err());
         config.starttls = true;
-        assert!(config.validate().is_ok());
+        assert!(config.validate().is_err()); // Missing configured secret is caught before serving.
         config.password_env = None;
         assert!(config.validate().is_err());
     }

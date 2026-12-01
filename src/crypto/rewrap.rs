@@ -56,6 +56,11 @@ pub fn rewrap_armored(
         pkesks.push(pkesk);
     }
     let policy = StandardPolicy::new();
+    if !crate::crypto::keyring::certificate_usable(list, &policy) {
+        return Err(CryptoError::KeyPolicy(
+            "list certificate is expired, revoked, or invalid".into(),
+        ));
+    }
     let mut recovered = None;
     'keys: for key in list
         .keys()
@@ -89,6 +94,10 @@ pub fn rewrap_armored(
     let mut new_packets = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for cert in subscribers {
+        if !crate::crypto::keyring::certificate_usable(cert, &policy) {
+            tracing::warn!(fingerprint = %cert.fingerprint(), "skipping expired, revoked, or invalid subscriber certificate");
+            continue;
+        }
         let mut usable = false;
         for key in cert
             .keys()

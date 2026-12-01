@@ -1,0 +1,11 @@
+# Copy to <subscribers_dir>/subscribers.toml. Verify fingerprints independently.
+# Certificate paths are filenames in that same directory; symlinks are refused.
+[[subscribers]]
+address = "alice@example.com"
+certificate = "alice.asc"
+fingerprint = "REPLACE_WITH_ALICES_FULL_PRIMARY_FINGERPRINT"
+
+[[subscribers]]
+address = "bob@example.com"
+certificate = "bob.asc"
+fingerprint = "REPLACE_WITH_BOBS_FULL_PRIMARY_FINGERPRINT"

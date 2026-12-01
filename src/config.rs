@@ -7,6 +7,7 @@ use std::{
 };
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub server: ServerConfig,
     pub smtp: SmtpConfig,
@@ -14,6 +15,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub lmtp_listen: String,
     pub lmtp_unix_socket: Option<PathBuf>,
@@ -28,6 +30,7 @@ pub struct ServerConfig {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct SmtpConfig {
     pub host: String,
     pub port: u16,
@@ -39,6 +42,7 @@ pub struct SmtpConfig {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ListConfig {
     pub address: String,
     pub display_name: String,
@@ -82,6 +86,11 @@ impl Config {
         if self.lists.is_empty() {
             bail!("at least one list is required");
         }
+        self.server
+            .lmtp_listen
+            .parse::<std::net::SocketAddr>()
+            .context("invalid LMTP socket address")?;
+        let mut seen = std::collections::HashSet::new();
         for list in &self.lists {
             validate_private_key_permissions(&list.private_key_path)?;
             if !list.subscribers_dir.is_dir() {
@@ -90,8 +99,29 @@ impl Config {
                     list.subscribers_dir.display()
                 );
             }
-            if list.address.trim().is_empty() || !list.address.contains('@') {
-                bail!("invalid list address");
+            list.address
+                .parse::<lettre::Address>()
+                .context("invalid list address")?;
+            if !seen.insert(list.address.to_ascii_lowercase()) {
+                bail!("duplicate list address");
+            }
+            if list.display_name.is_empty() || list.display_name.chars().any(char::is_control) {
+                bail!("invalid list display name");
+            }
+            if list.list_id.is_empty()
+                || !list
+                    .list_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+            {
+                bail!("invalid List-Id");
+            }
+            crate::crypto::keyring::load_list(list)?;
+            let snapshot = crate::crypto::keyring::load_subscribers(&list.subscribers_dir, true)?;
+            for recipient in snapshot.addresses {
+                if self.list(recipient.as_ref()).is_some() {
+                    bail!("subscriber points to a configured list, causing a forwarding loop");
+                }
             }
         }
         Ok(())
@@ -115,6 +145,21 @@ impl SmtpConfig {
         if self.host.is_empty() || self.port == 0 {
             bail!("SMTP host and port must be valid");
         }
+        if self
+            .host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        {
+            bail!("invalid SMTP host");
+        }
+        if let Some(variable) = &self.password_env {
+            let value = zeroize::Zeroizing::new(
+                std::env::var(variable).context("SMTP password environment variable is missing")?,
+            );
+            if value.is_empty() {
+                bail!("empty SMTP password");
+            }
+        }
         if self.helo_name.as_ref().is_some_and(|name| {
             name.is_empty()
                 || !name.is_ascii()
@@ -129,8 +174,8 @@ impl SmtpConfig {
 }
 
 pub fn validate_private_key_permissions(path: &Path) -> Result<()> {
-    let metadata =
-        fs::metadata(path).with_context(|| format!("stat private key {}", path.display()))?;
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("stat private key {}", path.display()))?;
     if !metadata.is_file() {
         bail!("private key is not a regular file");
     }

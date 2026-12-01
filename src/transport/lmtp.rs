@@ -125,7 +125,7 @@ async fn deliver(config: Arc<Config>, address: String, data: Arc<Vec<u8>>) -> &'
     let process_list = list.clone();
     // Key loading and public-key operations must not block a Tokio worker.
     let processed =
-        tokio::task::spawn_blocking(move || crate::mime::pgpmime::process(&data, &process_list))
+        tokio::task::spawn_blocking(move || crate::mime::pgpmime::prepare(&data, &process_list))
             .await;
     let outbound = match processed {
         Ok(Ok(outbound)) => outbound,
@@ -138,7 +138,9 @@ async fn deliver(config: Arc<Config>, address: String, data: Arc<Vec<u8>>) -> &'
             return "451 4.3.0 Processing unavailable\r\n";
         }
     };
-    match crate::transport::smtp::send(&config.smtp, &outbound, &list).await {
+    match crate::transport::smtp::send(&config.smtp, &outbound.message, &list, &outbound.recipients)
+        .await
+    {
         Ok(()) => "250 2.0.0 Accepted\r\n",
         Err(error) => {
             tracing::warn!(%error, "subscriber relay failed");
