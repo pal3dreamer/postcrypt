@@ -4,14 +4,91 @@ use crate::{
     error::{CryptoError, MimeError, PolicyViolation},
 };
 use anyhow::{Context, Result};
-use std::{future::Future, io, path::Path, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    io,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    net::{TcpListener, UnixListener},
+    net::{TcpListener, UnixListener, UnixStream},
     sync::Semaphore,
     task::JoinSet,
     time::timeout,
 };
+
+/// Global new-connection rate limiter (fixed-window). Prevents connection-
+/// flooding DoS that would otherwise exhaust the session semaphore.
+struct RateLimiter {
+    state: Mutex<(std::time::Instant, usize)>,
+    max: usize,
+}
+
+impl RateLimiter {
+    fn new(max: usize) -> Self {
+        Self {
+            state: Mutex::new((std::time::Instant::now(), 0)),
+            max,
+        }
+    }
+    /// Returns true if a new connection is allowed.
+    fn allow(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let (window_start, count) = *state;
+        let now = std::time::Instant::now();
+        if now.duration_since(window_start) >= Duration::from_secs(1) {
+            *state = (now, 1);
+            return true;
+        }
+        if count >= self.max {
+            return false;
+        }
+        *state = (window_start, count + 1);
+        true
+    }
+}
+
+/// Check the peer's Unix credentials (SO_PEERCRED) against the allowed UIDs.
+/// Default: only the process's own effective UID may connect. This enforces
+/// the caller identity on the Unix socket independently of directory permissions.
+fn unix_peer_allowed(stream: &UnixStream, allowed_uids: Option<&[u32]>) -> bool {
+    let Ok(cred) = stream.peer_cred() else {
+        return false;
+    };
+    let uid = cred.uid();
+    match allowed_uids {
+        Some(uids) => uids.contains(&uid),
+        // Safety: geteuid() is always safe to call; it has no side effects.
+        None => uid == unsafe { libc::geteuid() },
+    }
+}
+
+/// Temporarily set umask to restrict socket permissions during creation.
+/// Returns a guard that restores the original umask on drop.
+#[cfg(unix)]
+struct UmaskGuard {
+    old_umask: libc::mode_t,
+}
+
+#[cfg(unix)]
+impl UmaskGuard {
+    fn new(new_umask: libc::mode_t) -> Self {
+        // Safety: umask is a simple syscall that only manipulates process state.
+        // The only side effect is changing the process umask, which is what we want.
+        let old_umask = unsafe { libc::umask(new_umask) };
+        UmaskGuard { old_umask }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        // Safety: umask is a simple syscall. We're restoring to a previously valid state.
+        unsafe { libc::umask(self.old_umask) };
+    }
+}
 
 const COMMAND_LIMIT: usize = 512;
 const DATA_LINE_LIMIT: usize = 1000; // RFC 5321, including CRLF, excluding transparency dot.
@@ -52,30 +129,41 @@ pub async fn serve(path: &Path) -> Result<()> {
     let config = Arc::new(Config::load(path)?);
     config.validate()?;
     let tcp = TcpListener::bind(&config.server.lmtp_listen).await?;
-    // Refuse existing paths. Never remove an arbitrary file or a live socket.
-    let unix = config
-        .server
-        .lmtp_unix_socket
-        .as_ref()
-        .map(UnixListener::bind)
-        .transpose()?;
+    // Set restrictive umask (0o177) before creating the Unix socket to ensure it's
+    // created with 0o600 permissions from the start, preventing TOCTOU race conditions
+    // where another local user could connect between socket creation and chmod.
+    let unix = {
+        let _umask_guard = UmaskGuard::new(0o177);
+        config
+            .server
+            .lmtp_unix_socket
+            .as_ref()
+            .map(UnixListener::bind)
+            .transpose()?
+    };
     let _cleanup = config
         .server
         .lmtp_unix_socket
         .as_ref()
         .map(|path| SocketCleanup::new(path))
         .transpose()?;
-    if let Some(path) = &config.server.lmtp_unix_socket {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
     let slots = Arc::new(Semaphore::new(config.server.max_connections));
+    let rate = Arc::new(RateLimiter::new(config.server.max_connections_per_second));
+    let allowed_uids: Option<Arc<Vec<u32>>> = config
+        .server
+        .lmtp_unix_allowed_uids
+        .as_ref()
+        .map(|v| Arc::new(v.clone()));
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             signal = tokio::signal::ctrl_c() => { signal?; break; }
             result = tcp.accept() => {
                 let (stream, _) = result?;
+                if !rate.allow() {
+                    tracing::warn!("TCP connection rate limit reached; dropping connection");
+                    continue;
+                }
                 if let Ok(permit) = slots.clone().try_acquire_owned() {
                     let config = config.clone();
                     tasks.spawn(async move { let _permit = permit; run(stream, config).await; });
@@ -83,6 +171,16 @@ pub async fn serve(path: &Path) -> Result<()> {
             }
             result = async { match &unix { Some(listener) => listener.accept().await, None => std::future::pending().await } } => {
                 let (stream, _) = result?;
+                if !rate.allow() {
+                    tracing::warn!("Unix socket connection rate limit reached; dropping connection");
+                    continue;
+                }
+                // Verify peer UID before admitting the connection.
+                let uids_ref = allowed_uids.as_ref().map(|v| v.as_slice());
+                if !unix_peer_allowed(&stream, uids_ref) {
+                    tracing::warn!("Unix socket connection from unauthorized peer UID; dropping");
+                    continue;
+                }
                 if let Ok(permit) = slots.clone().try_acquire_owned() {
                     let config = config.clone();
                     tasks.spawn(async move { let _permit = permit; run(stream, config).await; });
@@ -252,8 +350,9 @@ where
         };
         let upper = command.to_ascii_uppercase();
         let status = if upper.starts_with("LHLO ")
-            && command[5..].bytes().all(|b| b.is_ascii_graphic())
             && command.len() > 5
+            && command[5..].len() <= 255
+            && command[5..].bytes().all(|b| b.is_ascii_graphic())
         {
             greeted = true;
             mail = false;
@@ -400,10 +499,12 @@ mod tests {
             server: ServerConfig {
                 lmtp_listen: "127.0.0.1:0".into(),
                 lmtp_unix_socket: None,
+                lmtp_unix_allowed_uids: None,
                 max_message_size: limit,
                 connection_timeout_seconds: 1,
                 max_connections: 4,
                 max_recipients: 3,
+                max_connections_per_second: 50,
             },
             smtp: SmtpConfig {
                 host: "localhost".into(),
