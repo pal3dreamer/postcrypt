@@ -1,3 +1,15 @@
+//! Configuration loading, validation, and security policy enforcement.
+//!
+//! This module defines the TOML configuration schema and validates all security-
+//! sensitive properties before the server starts:
+//! - Private key file permissions must be 0o600 (owner-only read/write)
+//! - Display names are length-limited and cannot contain quote/backslash characters
+//! - List addresses must be unique across all configured lists
+//! - SMTP credentials are validated if authentication is configured
+//!
+//! Configuration is loaded once at startup via [`Config::load()`] and must be
+//! validated with [`Config::validate()`] before use. Validation failures are
+//! fail-fast: the server refuses to start rather than operating with weak security.
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::{
@@ -90,7 +102,17 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        toml::from_str(&text).context("parsing TOML configuration")
+        toml::from_str(&text).with_context(|| {
+            format!(
+                "parsing TOML configuration from {}\n\
+                 Common issues:\n\
+                 - Check field names (e.g., 'passphrase_env', not 'passphrase')\n\
+                 - Verify [[lists]] uses double brackets for array of tables\n\
+                 - Ensure string values are quoted\n\
+                 - Check for typos in section names [server], [smtp], [[lists]]",
+                path.display()
+            )
+        })
     }
 
     pub fn validate(&self) -> Result<()> {

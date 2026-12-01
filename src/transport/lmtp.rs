@@ -125,6 +125,11 @@ impl Drop for SocketCleanup {
     }
 }
 
+/// Grace period for in-flight message deliveries during graceful shutdown.
+/// After SIGINT/SIGTERM, the server waits this long for active sessions to
+/// complete before forcibly terminating remaining tasks.
+const SHUTDOWN_GRACE_SECONDS: u64 = 90;
+
 pub async fn serve(path: &Path) -> Result<()> {
     let config = Arc::new(Config::load(path)?);
     config.validate()?;
@@ -194,7 +199,7 @@ pub async fn serve(path: &Path) -> Result<()> {
     drop(tcp);
     drop(unix);
     // Give in-flight deliveries a bounded opportunity to complete.
-    let grace = Duration::from_secs(90);
+    let grace = Duration::from_secs(SHUTDOWN_GRACE_SECONDS);
     if timeout(grace, async { while tasks.join_next().await.is_some() {} })
         .await
         .is_err()

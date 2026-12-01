@@ -1,11 +1,38 @@
-# Copy to <subscribers_dir>/subscribers.toml. Verify fingerprints independently.
-# Certificate paths are filenames in that same directory; symlinks are refused.
+# Subscriber manifest for explicit authorization and fingerprint pinning.
+#
+# SECURITY MODEL:
+# - Both address AND fingerprint are required (defense-in-depth)
+# - Fingerprints prevent certificate substitution attacks
+# - Certificate User IDs are NEVER used as delivery addresses
+# - This manifest is the authoritative source for who receives messages
+#
+# CERTIFICATE REQUIREMENTS:
+# - Must be OpenPGP certificates with encryption-capable keys
+# - Supported algorithms: RSA, ECDH, EdDSA (obsolete algorithms rejected)
+# - Must have at least one valid, non-expired, non-revoked encryption subkey
+# - Certificate files must be regular files (symlinks are rejected)
+# - Certificate paths must be filenames only (no directory traversal)
+#
+# OPERATIONAL NOTES:
+# - Expired/revoked certificates are skipped with warnings (or rejected in strict mode)
+# - Changes are picked up on the next message delivery
+# - Replace this file atomically (write temp file, then rename) to avoid partial reads
+# - Verify fingerprints through a trusted channel before adding subscribers
+#
+# FINGERPRINT FORMAT:
+# - Use full 40-hex-digit (160-bit) or 64-hex-digit (256-bit) fingerprints
+# - No spaces, colons, or other separators
+# - Case-insensitive but uppercase is conventional
+#
+# Example: gpg --with-colons --fingerprint alice@example.com
+#          Look for the "fpr" line, copy the hex string
+
 [[subscribers]]
 address = "alice@example.com"
 certificate = "alice.asc"
-fingerprint = "REPLACE_WITH_ALICES_FULL_PRIMARY_FINGERPRINT"
+fingerprint = "0123456789ABCDEF0123456789ABCDEF01234567"
 
 [[subscribers]]
 address = "bob@example.com"
 certificate = "bob.asc"
-fingerprint = "REPLACE_WITH_BOBS_FULL_PRIMARY_FINGERPRINT"
+fingerprint = "FEDCBA9876543210FEDCBA9876543210FEDCBA98"

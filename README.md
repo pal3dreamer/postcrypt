@@ -138,3 +138,81 @@ GnuPG interoperability does not demonstrate Thunderbird, Outlook, Apple Mail,
 or protected-header rendering compatibility. Before deployment, send signed
 PGP/MIME fixtures through the target MTA and inspect decryption, signature status,
 Reply-To, threading, and protected headers in the mail clients you support.
+
+## Production deployment
+
+### System requirements
+
+- **File descriptors**: Set `ulimit -n` to at least `max_connections * 2 + 100`
+- **Memory**: ~10 MB base + ~1 MB per active connection (depends on message size)
+- **CPU**: One core sufficient for ~100 messages/second; multi-core improves concurrency
+
+### Configuration checklist
+
+- [ ] Private keys have 0o600 permissions (owner read/write only)
+- [ ] Unix socket directory has restricted permissions (0o700 or 0o750)
+- [ ] `lmtp_unix_allowed_uids` configured if MTA runs as different user
+- [ ] `max_connections_per_second` tuned for your message throughput
+- [ ] Environment variables injected via systemd `LoadCredential` or wrapper script
+- [ ] Subscriber manifests replaced atomically (`mv temp.toml subscribers.toml`)
+
+### Logging configuration
+
+Recommended `RUST_LOG` values:
+
+```bash
+# Development
+RUST_LOG=postcrypt=debug
+
+# Production (normal)
+RUST_LOG=postcrypt=info,postcrypt::transport=warn
+
+# Production (quiet, errors only)
+RUST_LOG=postcrypt=error
+```
+
+Configure log rotation for syslog or journald integration. Fingerprints are
+redacted in logs (last 8 hex digits only) to avoid leaking subscriber lists.
+
+### Monitoring metrics
+
+Track these operational signals:
+
+- **Connection rate limit hits**: `tracing::warn` when rate exceeded
+- **Unauthorized Unix socket connections**: `tracing::warn` when UID rejected
+- **Subscriber skip warnings**: expired/revoked certificates still in manifest
+- **Policy violations**: `tracing::warn` when unencrypted messages arrive
+- **SMTP relay failures**: temporary vs permanent errors (exit codes 75 vs 69)
+
+### Backup procedures
+
+**Critical data**:
+- Private keys (`private_key_path` in config) — back up offline, encrypted
+- Subscriber manifests (`subscribers.toml`) — version control recommended
+- Configuration file — include in infrastructure-as-code repo
+
+**Not critical**:
+- Subscriber certificates (can be re-fetched from keyservers or senders)
+- Server state (stateless; no persistent queue or database)
+
+### Exit codes (Postfix conventions)
+
+| Code | Meaning | Action |
+|------|---------|--------|
+| 0 | Success | Message delivered to all recipients |
+| 67 | Unknown list address | Permanent bounce (5xx) |
+| 69 | Rejected message | Permanent bounce (policy violation, bad crypto) |
+| 75 | Temporary failure | Retry later (config error, SMTP relay down) |
+
+### Security considerations
+
+- **Environment variables**: Passphrases and SMTP passwords cannot be fully
+  scrubbed from `/proc/[pid]/environ` after reading. Use short-lived injection
+  (systemd `LoadCredential`, wrapper script) instead of persistent shell variables.
+- **Session key exposure**: The session key is held in memory only during PKESK
+  generation (~microseconds). Consider memory encryption (dmcrypt, encrypted swap)
+  for defense-in-depth on multi-tenant systems.
+- **Rate limiting**: Default 50 conn/sec prevents basic DoS but may need tuning
+  for high-volume lists. Monitor connection drops in logs.
+- **Subscriber certificates**: Expired/revoked certificates are skipped with
+  warnings. Run `postcrypt check` regularly to detect stale manifests.

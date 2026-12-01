@@ -6,6 +6,7 @@ lmtp_listen = "127.0.0.1:2424"
 # own effective UID when lmtp_unix_socket is set. Add the MTA's UID here when
 # it runs as a different user (e.g. postfix UID 101 and your app UID 1000):
 #   lmtp_unix_allowed_uids = [101]
+# This provides defense-in-depth beyond filesystem permissions.
 #
 max_message_size = 26214400
 connection_timeout_seconds = 60
@@ -21,13 +22,36 @@ port = 25
 starttls = false
 # username = "postcrypt"
 # password_env = "POSTCRYPT_SMTP_PASSWORD"
+#
+# SECURITY: Use short-lived environment injection (systemd LoadCredential,
+# wrapper script) rather than persistent shell variables. The env var cannot
+# be fully scrubbed from /proc/[pid]/environ after reading.
+#
 helo_name = "postcrypt.local"
 
 [[lists]]
 address = "team@example.com"
 display_name = "Security Team"
 list_id = "team.example.com"
+#
+# Private key security: Must be a regular file (not symlink) with 0o600
+# permissions (owner read/write only). Validation fails if permissions are
+# too permissive or if the file is accessible to other users.
+#
 private_key_path = "/etc/postcrypt/keys/team-secret.asc"
+#
+# Optional: passphrase environment variable if key is encrypted.
+# Same security considerations as SMTP password_env apply.
+#
 passphrase_env = "TEAM_KEY_PASS"
+#
+# Subscriber manifest directory containing subscribers.toml and certificate
+# files. See subscribers.example.toml for format. Changes are picked up on
+# the next message; replace atomically to avoid transient failures.
+#
 subscribers_dir = "/etc/postcrypt/subscribers/team/"
+#
+# If true, reject messages that aren't encrypted at submission time.
+# If false, accept plaintext messages but log a policy warning.
+#
 reject_unencrypted = true

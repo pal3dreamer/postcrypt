@@ -1,3 +1,17 @@
+//! Subscriber keyring management and certificate validation.
+//!
+//! This module loads OpenPGP certificates from the subscriber manifest and enforces
+//! defense-in-depth security policies:
+//! - Fingerprint pinning: each subscriber's certificate fingerprint must match the
+//!   pinned value in `subscribers.toml`, preventing certificate substitution attacks
+//! - TOCTOU protection: certificates are opened and fstat'd atomically to prevent
+//!   symlink swaps between directory scan and actual read
+//! - Algorithm allowlist: only RSAEncryptSign, ECDH, and EdDSA keys are accepted
+//! - Policy enforcement: expired, revoked, or policy-violating certificates are
+//!   rejected (strict mode) or skipped with warnings (normal mode)
+//!
+//! The subscriber manifest (`subscribers.toml`) is the authoritative source for
+//! delivery destinations. Certificate User IDs are never used as addresses.
 use anyhow::{Context, Result};
 use sequoia_openpgp::{
     cert::Cert,

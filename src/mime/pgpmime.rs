@@ -1,3 +1,18 @@
+//! PGP/MIME message preparation and header rewriting (RFC 3156).
+//!
+//! This module transforms incoming PGP/MIME messages for list forwarding:
+//! 1. Rewrites headers for list delivery (From, Reply-To, List-* fields)
+//! 2. Rewraps the encrypted body with new subscriber PKESKs
+//! 3. Assembles a valid multipart/encrypted structure with crypto-random boundary
+//!
+//! **RFC 3156 compliance**: The output is a valid PGP/MIME message with:
+//! - multipart/encrypted Content-Type with protocol="application/pgp-encrypted"
+//! - Version control part (application/pgp-encrypted)
+//! - Encrypted data part (application/octet-stream with inline disposition)
+//!
+//! **Security**: MIME boundaries are generated from 16 bytes of cryptographic
+//! randomness and validated to not appear in the message payload, preventing
+//! boundary injection attacks.
 use crate::{
     config::ListConfig,
     crypto::{keyring, rewrap},
@@ -10,6 +25,16 @@ pub fn process(raw: &[u8], list: &ListConfig) -> anyhow::Result<Vec<u8>> {
     Ok(prepare(raw, list)?.message)
 }
 
+/// A PGP/MIME message prepared for SMTP delivery.
+///
+/// Contains the complete RFC 5322 message (headers + body) and the envelope
+/// recipient addresses extracted from the subscriber manifest. The message
+/// is fully assembled and ready to pass to the SMTP transport.
+///
+/// **Invariants:**
+/// - `message` is a valid RFC 5322 message with CRLF line endings
+/// - `recipients` matches the subscriber list that was used for rewrapping
+/// - Each recipient has a corresponding PKESK in the encrypted message body
 pub struct PreparedMessage {
     pub message: Vec<u8>,
     pub recipients: Vec<lettre::Address>,
@@ -101,16 +126,18 @@ pub fn prepare(raw: &[u8], list: &ListConfig) -> anyhow::Result<PreparedMessage>
 /// with the message content. Boundaries must be unique per RFC 2046 and not
 /// appear in the MIME parts; this ensures both properties.
 fn random_boundary(message: &[u8]) -> anyhow::Result<String> {
-    // Generate 16 random bytes → base64 encoding for a readable boundary.
-    let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes)
-        .map_err(|e| anyhow::anyhow!("random boundary generation failed: {e}"))? ;
-    let encoded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&bytes);
-    let candidate = format!("postcrypt-{}", encoded);
-    // Check the boundary isn't already in the message (defensive, cheap).
-    if message.windows(candidate.len()).any(|w| w == candidate.as_bytes()) {
-        // Collision is astronomically unlikely; recursive call catches infinite loops.
-        return random_boundary(message);
+    const MAX_ATTEMPTS: usize = 10;
+    for attempt in 0..MAX_ATTEMPTS {
+        let mut bytes = [0u8; 16];
+        getrandom::getrandom(&mut bytes)
+            .map_err(|e| anyhow::anyhow!("random boundary generation failed: {e}"))?;
+        let encoded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&bytes);
+        let candidate = format!("postcrypt-{}", encoded);
+        // Check the boundary isn't already in the message (defensive, cheap).
+        if !message.windows(candidate.len()).any(|w| w == candidate.as_bytes()) {
+            return Ok(candidate);
+        }
+        tracing::warn!(attempt, "boundary collision detected, retrying");
     }
-    Ok(candidate)
+    anyhow::bail!("failed to generate unique boundary after {MAX_ATTEMPTS} attempts")
 }

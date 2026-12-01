@@ -1,4 +1,20 @@
-//! Only PKESKs are decrypted. Encrypted data is borrowed as opaque wire bytes.
+//! SEIPD packet rewrapping without body decryption (zero-plaintext exposure).
+//!
+//! This module implements the core cryptographic operation: replacing PKESKs
+//! (session key packets) in an OpenPGP message without touching the encrypted
+//! message body. The encrypted data remains opaque wire bytes throughout.
+//!
+//! **Security guarantee**: The plaintext message body is NEVER decrypted or
+//! held in memory. Only the session key (which decrypts the body) is briefly
+//! recovered, used to generate new PKESKs for subscribers, then immediately
+//! dropped from memory.
+//!
+//! **Validation**: The framing parser enforces strict limits on packet structure
+//! to prevent DoS attacks via crafted length fields, excessive partial chunks,
+//! or integer overflow on 32-bit platforms (all arithmetic uses u64 internally).
+//!
+//! **Compatibility**: Supports only SEIPD v1 (tag 18) with AES-128/192/256.
+//! Rejects unsupported algorithms, malformed packets, and non-message structures.
 use crate::error::CryptoError;
 use pgp::{
     parse::{PacketParser, PacketParserResult, Parse},
@@ -20,6 +36,8 @@ const MAX_PARTIAL_CHUNKS: usize = 1000;
 /// Cap on the dearmored binary form. Armored input is already bounded by the
 /// transport's message-size limit, but this provides defense-in-depth.
 const MAX_BINARY_SIZE: usize = 64 * 1024 * 1024;
+/// Minimum size for valid partial-body SEIPD chunks per OpenPGP spec.
+const MIN_PARTIAL_CHUNK_SIZE: u64 = 512;
 
 /// Short, non-identifying form of a fingerprint for logs: last 8 hex digits.
 fn short_fingerprint(fp: &pgp::Fingerprint) -> String {
@@ -154,8 +172,9 @@ pub fn rewrap_armored(
         return Err(CryptoError::UnsupportedPacketStructure);
     }
     // Phase 4: session key is live only for this tight serialization loop.
-    let mut new_packets = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    // Pre-allocate capacity to avoid reallocations (typical PKESK is ~100-150 bytes).
+    let mut new_packets = Vec::with_capacity(usable.len() * 150);
+    let mut seen = std::collections::HashSet::with_capacity(usable.len());
     for cert in &usable {
         for key in cert
             .keys()
@@ -243,7 +262,7 @@ fn frames(input: &[u8]) -> Result<Vec<Frame<'_>>, CryptoError> {
                         (u64::from(u32::from_be_bytes(b.try_into().unwrap())), false)
                     }
                 };
-                if partial && (tag != 18 || (offset == start + 2 && len_u64 < 512)) {
+                if partial && (tag != 18 || (offset == start + 2 && len_u64 < MIN_PARTIAL_CHUNK_SIZE)) {
                     return Err(CryptoError::UnsupportedPacketStructure);
                 }
                 let len = usize::try_from(len_u64)
