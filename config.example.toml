@@ -1,0 +1,22 @@
+[server]
+lmtp_listen = "127.0.0.1:2424"
+# lmtp_unix_socket = "/var/run/postcrypt/lmtp.sock"
+max_message_size = 26214400
+connection_timeout_seconds = 60
+
+[smtp]
+host = "127.0.0.1"
+port = 25
+starttls = false
+# username = "postcrypt"
+# password_env = "POSTCRYPT_SMTP_PASSWORD"
+helo_name = "postcrypt.local"
+
+[[lists]]
+address = "team@example.com"
+display_name = "Security Team"
+list_id = "team.example.com"
+private_key_path = "/etc/postcrypt/keys/team-secret.asc"
+passphrase_env = "TEAM_KEY_PASS"
+subscribers_dir = "/etc/postcrypt/subscribers/team/"
+reject_unencrypted = true
